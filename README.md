@@ -1,16 +1,64 @@
-# Spring AI Demo (`pokemonSB`)
+# Pokémon Pixel Guesser (`pokemonSB`)
 
-Building a simple Spring AI application requires minimal setup by leveraging Spring Boot's auto-configuration and the `ChatClient` API.
+> An interactive full-stack web application where users draw Pokémon using a drag-and-drop / paint pixel grid in **Next.js**, and a **Spring AI multimodal backend** identifies the Pokémon to return official artwork and details from a **PostgreSQL** database.
 
 ---
 
-## Getting Started
+## 💡 Project Idea & Overview
 
-### 1. Add Spring AI Dependencies
+The goal of **pokemonSB** is to combine nostalgic pixel art creation with modern multimodal generative AI:
 
-> **Prerequisite:** Using Spring Boot 3.2+
+1. **Pixel Art Canvas (Frontend)**: Users create Pokémon artwork on an interactive, fluid pixel grid with drag-and-drop / continuous drag-painting color palettes.
+2. **AI Vision Recognition (Spring AI)**: The canvas image is converted to Base64 and sent to a Spring Boot backend powered by Spring AI. The multimodal vision model evaluates the pixel drawing and identifies the Pokémon name.
+3. **Database Asset Lookup (PostgreSQL)**: The backend queries a PostgreSQL database containing official Pokémon metadata (names, official high-res artwork URLs, types, stats).
+4. **Instant Reveal**: The frontend displays the official Pokémon card, comparing the user's pixel art with the official artwork.
 
-Add the Spring AI BOM and the OpenAI starter to your `pom.xml`. This abstracts away the underlying HTTP client calls and JSON parsing.
+---
+
+## 🏗️ Architecture & Deployment
+
+This architecture pairs a **Next.js drawing interface** with a **multimodal Spring AI backend**, using a **PostgreSQL database** as the final source of truth for official assets.
+
+```mermaid
+flowchart LR
+    subgraph Frontend["Frontend (Vercel)"]
+        UI["Next.js (React) UI"]
+        Canvas["Pixel Art Canvas (Drag & Paint)"]
+        Export["Export Base64 Image"]
+    end
+
+    subgraph Backend["Backend (Render)"]
+        API["Spring Boot REST Controller"]
+        SpringAI["Spring AI ChatClient (Multimodal)"]
+    end
+
+    subgraph CloudServices["External & Data Layer"]
+        OpenAI["OpenAI Vision Model (GPT-4o)"]
+        Postgres[("PostgreSQL Database")]
+    end
+
+    Canvas --> Export
+    Export -->|"POST /api/pokemon/identify"| API
+    API --> SpringAI
+    SpringAI <-->|"Vision Prompt + Image Media"| OpenAI
+    SpringAI -->|"Guessed Name"| API
+    API -->|"findByNameIgnoreCase(name)"| Postgres
+    Postgres -->|"Pokemon Entity (Photo URL)"| API
+    API -->|"Response: { name, photoUrl }"| UI
+```
+
+### Hosting Strategy:
+- **Frontend**: Deployed on **Vercel** for fast edge routing and optimal Next.js SSR/CSR performance.
+- **Backend**: Containerized Spring Boot service hosted on **Render**.
+- **Database**: Managed **PostgreSQL** instance on Render / Supabase / Neon.
+
+---
+
+## 🧠 Spring AI Multimodal Backend
+
+### 1. Dependencies (`pom.xml`)
+
+Using Spring Boot 3.2+:
 
 ```xml
 <dependencyManagement>
@@ -31,119 +79,186 @@ Add the Spring AI BOM and the OpenAI starter to your `pom.xml`. This abstracts a
         <artifactId>spring-boot-starter-web</artifactId>
     </dependency>
     <dependency>
+        <groupId>org.springframework.boot</groupId>
+        <artifactId>spring-boot-starter-data-jpa</artifactId>
+    </dependency>
+    <dependency>
+        <groupId>org.postgresql</groupId>
+        <artifactId>postgresql</artifactId>
+        <scope>runtime</scope>
+    </dependency>
+    <dependency>
         <groupId>org.springframework.ai</groupId>
         <artifactId>spring-ai-openai-spring-boot-starter</artifactId>
     </dependency>
 </dependencies>
 ```
 
----
-
-### 2. Configure the API Key
-
-**`application.properties`**
-
-Spring AI will automatically configure the OpenAI connection if it finds the key in your environment.
+### 2. Configuration (`application.properties`)
 
 ```properties
-spring.application.name=spring-ai-demo
+spring.application.name=pokemon-sb-service
+
+# OpenAI API Key (configured via environment variable)
 spring.ai.openai.api-key=${OPENAI_API_KEY}
+spring.ai.openai.chat.options.model=gpt-4o
+
+# PostgreSQL Database Configuration
+spring.datasource.url=${DATABASE_URL:jdbc:postgresql://localhost:5432/pokemondb}
+spring.datasource.username=${DATABASE_USER:postgres}
+spring.datasource.password=${DATABASE_PASSWORD:postgres}
+spring.jpa.hibernate.ddl-auto=update
 ```
 
 > [!TIP]
-> Set `OPENAI_API_KEY` as an environment variable in your run configuration (e.g., in IntelliJ IDEA or your terminal) to avoid committing it to version control.
+> Keep `OPENAI_API_KEY` and database credentials in your environment variables or secret manager—never commit secrets to version control.
 
----
+### 3. Multimodal Identification Controller
 
-### 3. Create the Chat Controller
-
-**Exposing the REST endpoint**
-
-Spring AI provides `ChatClient.Builder` for a fluent, chainable API. We inject this builder directly into the controller to create our client instance.
+The controller decodes the Base64 image payload from the Next.js frontend, feeds it to Spring AI as image `Media`, queries PostgreSQL for the official record, and returns the response.
 
 ```java
-package com.example.springaidemo;
+package com.example.pokemonsb.controller;
 
+import com.example.pokemonsb.dto.GuessedPokemonResponse;
+import com.example.pokemonsb.dto.PixelArtPayload;
+import com.example.pokemonsb.entity.Pokemon;
+import com.example.pokemonsb.repository.PokemonRepository;
 import org.springframework.ai.chat.client.ChatClient;
-import org.springframework.web.bind.annotation.GetMapping;
-import org.springframework.web.bind.annotation.RequestParam;
-import org.springframework.web.bind.annotation.RestController;
+import org.springframework.ai.chat.messages.UserMessage;
+import org.springframework.ai.chat.prompt.Prompt;
+import org.springframework.ai.model.Media;
+import org.springframework.util.MimeTypeUtils;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.Base64;
+import java.util.List;
 
 @RestController
-public class ChatController {
+@RequestMapping("/api/pokemon")
+@CrossOrigin(origins = "*") // Configure with your Vercel domain in production
+public class PokemonIdentifierController {
 
     private final ChatClient chatClient;
+    private final PokemonRepository pokemonRepository;
 
-    // Spring injects the autoconfigured builder
-    public ChatController(ChatClient.Builder builder) {
+    public PokemonIdentifierController(ChatClient.Builder builder, PokemonRepository pokemonRepository) {
         this.chatClient = builder.build();
+        this.pokemonRepository = pokemonRepository;
     }
 
-    @GetMapping("/api/chat")
-    public String chat(@RequestParam(defaultValue = "Tell me a programming joke") String message) {
-        return chatClient.prompt(message)
-                         .call()
-                         .content();
+    @PostMapping("/identify")
+    public GuessedPokemonResponse identifyPokemon(@RequestBody PixelArtPayload payload) {
+        // 1. Decode base64 image from Next.js frontend
+        byte[] imageBytes = Base64.getDecoder().decode(payload.getBase64());
+        var media = new Media(MimeTypeUtils.IMAGE_PNG, imageBytes);
+
+        // 2. Multimodal prompt to Spring AI
+        var userMessage = new UserMessage(
+            "Identify the Pokemon in this pixel art. Return strictly the name, nothing else.", 
+            List.of(media)
+        );
+
+        String guessedName = chatClient.prompt(new Prompt(userMessage))
+                                       .call()
+                                       .content()
+                                       .trim();
+
+        // 3. PostgreSQL Database lookup for official asset
+        Pokemon entity = pokemonRepository.findByNameIgnoreCase(guessedName);
+        if (entity == null) {
+            return new GuessedPokemonResponse(guessedName, null, "Pokemon not found in official database");
+        }
+
+        return new GuessedPokemonResponse(entity.getName(), entity.getPhotoUrl(), "Success");
     }
+}
+```
+
+### 4. Database Entity & Repository
+
+```java
+package com.example.pokemonsb.entity;
+
+import jakarta.persistence.*;
+
+@Entity
+@Table(name = "pokemon")
+public class Pokemon {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long id;
+
+    @Column(nullable = false, unique = true)
+    private String name;
+
+    @Column(name = "photo_url", nullable = false)
+    private String photoUrl;
+
+    // Getters and Setters
+    public Long getId() { return id; }
+    public String getName() { return name; }
+    public void setName(String name) { this.name = name; }
+    public String getPhotoUrl() { return photoUrl; }
+    public void setPhotoUrl(String photoUrl) { this.photoUrl = photoUrl; }
+}
+```
+
+```java
+package com.example.pokemonsb.repository;
+
+import com.example.pokemonsb.entity.Pokemon;
+import org.springframework.data.jpa.repository.JpaRepository;
+import org.springframework.stereotype.Repository;
+
+@Repository
+public interface PokemonRepository extends JpaRepository<Pokemon, Long> {
+    Pokemon findByNameIgnoreCase(String name);
 }
 ```
 
 ---
 
-### 4. Run and Test
+## ⚡ Next.js Grid Performance Optimization
 
-**Send a GET request**
+Painting on a pixel grid (e.g. 32x32 = 1,024 cells, or 64x64 = 4,096 cells) can suffer from lag if implemented naively with React DOM state.
 
-Start your application and test the endpoint through your browser, Postman, or terminal:
+### Recommended Approaches for 60 FPS Painting:
+
+1. **HTML5 Canvas vs. DOM Nodes**:
+   - Instead of rendering thousands of `<div>` elements that trigger React re-renders on mouse drag, use an HTML5 `<canvas>`.
+   - Drawing pixels directly using `canvasContext.fillRect()` runs on hardware-accelerated GPU pipelines without DOM overhead.
+
+2. **Pointer Events & Pointer Capture**:
+   - Use `onPointerDown`, `onPointerMove`, and `onPointerUp` with `element.setPointerCapture(event.pointerId)`.
+   - Prevents lost drag inputs when the user draws quickly outside the canvas boundaries.
+
+3. **`requestAnimationFrame` Throttling**:
+   - Throttle continuous mouse move / paint events to screen refresh rates using `requestAnimationFrame`.
+
+4. **1D Pixel Buffer for State**:
+   - Store pixel states in a typed array (e.g. `Uint32Array` or `Uint8ClampedArray`) instead of a 2D JavaScript array for instant serialization and minimal memory footprint.
+
+---
+
+## 🚀 Execution & Testing
+
+### Test Identification API with cURL
 
 ```bash
-curl "http://localhost:8080/api/chat?message=Explain+dependency+injection+in+one+sentence"
+curl -X POST "http://localhost:8080/api/pokemon/identify" \
+     -H "Content-Type: application/json" \
+     -d '{"base64": "<BASE64_ENCODED_PNG_STRING>"}'
 ```
 
 ---
 
-## Next Steps: Adding Chat Memory
+## 🗺️ Project Implementation Roadmap
 
-To allow the AI to remember previous messages in multi-turn conversations:
-
-1. **Configure a `ChatMemory` Bean:**
-   ```java
-   import org.springframework.ai.chat.memory.ChatMemory;
-   import org.springframework.ai.chat.memory.InMemoryChatMemory;
-   import org.springframework.context.annotation.Bean;
-   import org.springframework.context.annotation.Configuration;
-
-   @Configuration
-   public class AppConfig {
-       @Bean
-       public ChatMemory chatMemory() {
-           return new InMemoryChatMemory();
-       }
-   }
-   ```
-
-2. **Register the Memory Advisor in `ChatController`:**
-   ```java
-   import org.springframework.ai.chat.client.advisor.MessageChatMemoryAdvisor;
-
-   public ChatController(ChatClient.Builder builder, ChatMemory chatMemory) {
-       this.chatClient = builder
-               .defaultAdvisors(new MessageChatMemoryAdvisor(chatMemory))
-               .build();
-   }
-   ```
-
-3. **Pass Conversation ID in Chat Requests:**
-   ```java
-   import static org.springframework.ai.chat.client.advisor.AbstractChatMemoryAdvisor.CHAT_MEMORY_CONVERSATION_ID_KEY;
-
-   @GetMapping("/api/chat")
-   public String chat(
-           @RequestParam(defaultValue = "Tell me a programming joke") String message,
-           @RequestParam(defaultValue = "default") String conversationId) {
-       return chatClient.prompt(message)
-                        .advisors(a -> a.param(CHAT_MEMORY_CONVERSATION_ID_KEY, conversationId))
-                        .call()
-                        .content();
-   }
-   ```
+- [x] Spring AI Multimodal setup & OpenAI configuration
+- [x] PostgreSQL schema for Pokémon assets and names
+- [ ] Next.js project initialization with pixel canvas & color picker palette
+- [ ] Vercel deployment pipeline setup for Next.js frontend
+- [ ] Dockerize Spring Boot backend and deploy to Render
+- [ ] Seed PostgreSQL with Generation 1–9 Pokémon artwork URLs
+- [ ] Add real-time confidence scores and chat memory for guessing revisions
